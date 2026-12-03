@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import time
 import re
 from functools import partial
 from pathlib import Path
@@ -334,17 +335,26 @@ class _Collector:
             conn, task_id=sub["task_id"], platform=sub["platform"], chat_id=sub["chat_id"],
             thread_id=sub.get("thread_id") or "", kinds=TERMINAL_KINDS,
         )
-        from gateway.kanban_slack_progress import progress_update_needed
+        from gateway.kanban_slack_progress import owns_progress_card, progress_snapshot
 
-        metadata = sub.get("delivery_metadata") or {}
-        if not events and metadata.get("kanban_progress_root") != sub["task_id"]:
+        card_owner = platform == "slack" and owns_progress_card(sub)
+        if not events and not card_owner:
             return None
         task = self.kb.get_task(conn, sub["task_id"])
-        if not events and not progress_update_needed(task, sub):
+        progress = None
+        if card_owner and task:
+            children = [row[0] for row in conn.execute(
+                "SELECT t.status FROM task_links AS links JOIN tasks AS t ON t.id = links.parent_id "
+                "WHERE links.child_id = ?",
+                (sub["task_id"],),
+            )]
+            progress = progress_snapshot(task, sub, children, time.time())
+        if not events and progress is None:
             return None
         logger.debug("kanban notifier: claimed %d event(s) for %s on board %s cursor %s→%s",
                      len(events), sub["task_id"], slug, old_cursor, cursor)
-        return {"sub": sub, "old_cursor": old_cursor, "cursor": cursor, "events": events, "task": task, "board": slug}
+        return {"sub": sub, "old_cursor": old_cursor, "cursor": cursor, "events": events,
+                "task": task, "board": slug, "slack_progress": progress}
 
     def collect_board(self, slug: str) -> None:
         """Claim events on one board, appending delivery dicts to ``deliveries``."""

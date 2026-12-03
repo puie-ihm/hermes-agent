@@ -2230,6 +2230,11 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         if blocked:
             return blocked
         chat_id = await self._dm_target(chat_id, metadata)
+        # Persisted automation wakes can deliver directly through this adapter
+        # without passing the normal agent-decision response filter.
+        if content.strip() == "[[silent]]":
+            await self._clear_thread_status_quietly(chat_id, metadata)
+            return SendResult(success=True)
         thread_ts = None
         try:
             team_id = self._metadata_team_id(metadata)

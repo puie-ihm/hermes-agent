@@ -92,6 +92,20 @@ from hermes_cli.version_info import hermes_user_agent
 _SLACK_ERROR_BODY_LIMIT_BYTES = 8 * 1024
 _BOOL_WORDS = frozenset({"1", "0", "true", "false", "yes", "no", "on", "off"})
 
+# thread_followup_mode=agent: prefixed to an unmentioned follow-up that reaches the model
+# (Jev triage fell through). The tokens are parsed by _consume_decision_sentinels.
+_FOLLOWUP_DECISION_PROMPT = (
+    "[Thread follow-up — you were NOT directly @-mentioned in this message. Decide how to respond:\n"
+    "- Reply normally ONLY if it concerns you or you can genuinely help.\n"
+    "- Output exactly [[react:emoji]] (e.g. [[react:+1]], [[react:eyes]], [[react:pray]]) to "
+    "acknowledge with a single emoji and say nothing.\n"
+    "- Output exactly [[silent]] if this is a conversation between others that does not need you.\n"
+    "If the message addresses someone else by name (even without an @mention) or continues a "
+    "side-conversation between other people, choose [[silent]] or [[react:emoji]] unless you are "
+    "clearly also being asked.\n"
+    "Pick the lightest appropriate option; do not be chatty.]"
+)
+
 # Model picker Block Kit action IDs. The picker is a two-step drill-down:
 # provider static_select → model static_select, plus Back/Cancel buttons.
 _MODEL_PICKER_PROVIDER_ACTION = "hermes_model_provider"
@@ -885,8 +899,13 @@ def _resolve_slack_proxy_url() -> Optional[str]:
 
 def _slack_dedup_ttl_seconds() -> float:
     """Dedup window for Socket Mode replays (override: ``SLACK_DEDUP_TTL_SECONDS``).
-    Slack replays un-acked events on reconnect, sometimes minutes later, so the window must span the
-    worst-case gap; memory is bounded by ``MessageDeduplicator(max_size=...)``, not the TTL.
+
+    Slack replays un-acked events on reconnect, and a Socket Mode envelope that Slack
+    believed was never acked can be redelivered *hours* later (the 24h envelope retention
+    window), not just the ~6 min websocket reconnect gap. The window therefore defaults to
+    a full day so a late replay is suppressed instead of producing a second bot reply.
+    Memory is NOT bounded by the TTL — ``MessageDeduplicator(max_size=...)`` caps entries —
+    so a long window costs nothing beyond the max_size dict.
 
     See #4777.
     """
@@ -898,7 +917,7 @@ def _slack_dedup_ttl_seconds() -> float:
                 return value
         except ValueError:
             logger.warning("[Slack] Invalid SLACK_DEDUP_TTL_SECONDS=%r; using default", raw)
-    return 3600.0  # 1 hour — covers Slack reconnect redelivery windows
+    return 24 * 60 * 60.0  # 24h — Slack's envelope retention, i.e. the worst-case replay gap
 
 
 # Audio mimetype → extension matching the container bytes: Slack voice clips are MP4/AAC, and
@@ -1056,7 +1075,9 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         # redelivery gap (max_size bounds memory, so a long window is safe).
         # Dedup cache: prevents duplicate bot responses when Socket Mode reconnects redeliver events
         # (#4777).
-        self._dedup = MessageDeduplicator(ttl_seconds=_slack_dedup_ttl_seconds())
+        # Dedup cache: Slack redelivers un-acked Socket Mode envelopes on reconnect (up to its 24h
+        # retention), so the window is a day; max_size — not the TTL — bounds memory.
+        self._dedup = MessageDeduplicator(max_size=10000, ttl_seconds=_slack_dedup_ttl_seconds())
         # ts of messages already routed to the agent, so later edits don't re-trigger a reply.
         self._processed_message_ts: dict[str, float] = {}
         # approval / clarify message_ts (or (team_id, ts)) → resolved; blocks double-clicks.
@@ -1587,7 +1608,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
     def _register_bolt_handlers(self) -> None:
         """Wire every Bolt listener onto ``self._app``; must run before Socket Mode starts."""
         # Bolt injects listener args by NAME (None for unknown), so every handler takes
-        # (event, say, body). message + app_mention share an event ts, so the deduplicator drops
+        # (event, say, body, ack). message + app_mention share an event ts, so the deduplicator drops
         # the second. file_created/file_change are acked (no-op) to avoid "unhandled request" noise.
         async def _noop(event, body):
             return None
@@ -1599,7 +1620,14 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             return _handler
 
         def _listener_for(handler):
-            async def _listener(event, say, body):
+            async def _listener(event, say, body, ack):
+                # Socket Mode envelope ack: slack-bolt only sends the WebSocket ack to Slack when
+                # the listener calls ``await ack()``; otherwise it waits for the listener to return.
+                # This listener runs the relevance filter, media downloads and the whole agent turn
+                # before returning, so without an explicit early ack the envelope can sit unacked for
+                # minutes and Slack redelivers it (same-ts replay → second reply). Ack FIRST, then
+                # work; the deduplicator suppresses any replay that still arrives.
+                await ack()
                 await handler(event, body)
 
             return _listener
@@ -3194,6 +3222,21 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         self, channel: str, timestamp: str, emoji: str, team_id: str = "") -> bool:
         return await self._react(channel, timestamp, emoji, team_id, remove=True)
 
+    async def _apply_decision_reaction(self, event, emoji: str) -> bool:
+        """React to the trigger message with a single emoji (agent-decision
+        ``[[react:emoji]]`` path). Independent of the eyes→check lifecycle gate.
+
+        Called from ``BasePlatformAdapter._consume_decision_sentinels`` — the
+        shared egress filter — so it must tolerate a synthetic event
+        (``SimpleNamespace`` carrying only ``message_id`` + ``source.chat_id``)
+        as well as a real ``MessageEvent``.
+        """
+        ts = getattr(event, "message_id", None)
+        channel_id = getattr(getattr(event, "source", None), "chat_id", None)
+        if not ts or not channel_id:
+            return False
+        return await self._add_reaction(channel_id, ts, emoji)
+
     def _reactions_enabled(self) -> bool:
         """Whether message reactions are enabled (scoped ``SLACK_REACTIONS`` → ``extra.reactions`` → on)."""
         configured = _extra_or_secret(self.config.extra, "reactions", "SLACK_REACTIONS", "true")
@@ -3752,6 +3795,26 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         self._evict_oldest_by_ts(
             self._titled_assistant_threads, self._TITLED_ASSISTANT_THREADS_MAX, lambda e: e[2])
 
+    @staticmethod
+    def _session_chat_type(channel_id: str, is_dm: bool) -> str:
+        """Session-key ``chat_type`` — DELIBERATELY DISTINCT from the routing ``is_dm``.
+
+        ``is_dm`` (``channel_type in {"im","mpim"}``) drives routing / reaction /
+        security GATING, where an MPIM (group DM) is correctly treated as a
+        persistent DM-style surface. That gating MUST NOT change.
+
+        For the SESSION KEY an MPIM is a SHARED, multi-party surface and must key
+        as ``"group"`` — exactly like the slash-command and
+        ``_has_active_session_for_thread`` paths already do. Keying MPIMs off
+        ``is_dm`` split the SAME thread across two session keys: a plain
+        ``message`` event (``channel_type="mpim"`` → ``is_dm``) landed on
+        ``slack:dm:…`` while an ``app_mention`` (no ``channel_type``, C/G-prefixed
+        → not ``is_dm``) landed on ``slack:group:…``, so the bot "forgot"
+        mid-thread. Only a genuine 1:1 DM (``im`` + D-prefix) keys as ``"dm"``;
+        every other surface (mpim, channel) keys as ``"group"``.
+        """
+        return "dm" if is_dm and channel_id.startswith("D") else "group"
+
     async def _seed_dm_session(
         self, metadata: dict[str, str], *, thread_ts: Optional[str], fail_log: tuple[Any, ...]
     ) -> None:
@@ -3765,7 +3828,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             chat_id=channel_id,
             chat_name=self._channel_name_cache.get(
                 (str(metadata.get("team_id") or ""), channel_id), channel_id),
-            chat_type="dm",
+            chat_type=self._session_chat_type(channel_id, True),
             user_id=user_id,
             thread_id=thread_ts,
             chat_topic=metadata.get("context_channel_id") or None,
@@ -4261,7 +4324,12 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             return True
         free_channel = self._slack_is_free_channel(channel_id)
         if not free_channel and self._slack_strict_mention() and not is_mentioned:
-            return False  # Strict mode: ignore until @-mentioned again
+            # Strict mode: ignore until @-mentioned again, except a follow-up in the bot's own
+            # thread under thread_followup_mode=agent (the fork checked that branch first).
+            return self._agent_followup_applies(
+                event=None, channel_id=channel_id, event_thread_ts=event_thread_ts,
+                team_id=team_id, is_mentioned=is_mentioned, is_thread_reply=is_thread_reply,
+                user_id=user_id, is_dm=is_dm)
         if thread_gated:
             logger.debug(
                 "[Slack] Ignoring thread reply without mention "
@@ -4274,7 +4342,126 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             return await self._should_wake_on_unmentioned_message(
                 event_thread_ts=event_thread_ts, channel_id=channel_id, user_id=user_id,
                 team_id=team_id, is_thread_reply=is_thread_reply,
-                chat_type="dm" if is_dm else "group")
+                chat_type=self._session_chat_type(channel_id, is_dm))
+        return True
+
+    # ── Agent follow-up gate (fork: slack.thread_followup_mode=agent) ──────
+    #
+    # The fork ran this block inline in its mention-gating chain. Upstream's
+    # rewrite centralised the gates in ``_channel_gate_allows`` and dropped the
+    # branch, so the helpers it needs (``_thread_followup_mode``,
+    # ``_in_bot_thread``, ``_is_bot_authored_followup``) survived as dead code.
+    # It is re-attached here as a separate gate because it is NOT a mention
+    # rule: it decides whether to spend a turn at all, and it can emit a
+    # reaction. Behaviour is the spec, not the old call site.
+
+    def _agent_followup_applies(
+            self, *, event: dict, channel_id: str, event_thread_ts, team_id: str,
+            is_mentioned: bool, is_thread_reply: bool, user_id: str,
+            is_dm: bool) -> bool:
+        """True for exactly the message class the fork's agent branch owned: an
+        unmentioned reply inside a thread the bot already participates in, in a
+        mention-gated channel, with ``thread_followup_mode=agent``.
+
+        The three exclusions mirror the fork's elif ordering — a free-response
+        channel, ``require_mention: false``, or an actual @mention each took an
+        earlier branch there, so Jev must not preempt them here either.
+        """
+        if is_mentioned or not is_thread_reply or not event_thread_ts:
+            return False
+        if is_dm and str(channel_id).startswith("D"):
+            return False  # a 1:1 DM is always addressed to the bot (the fork never triaged it)
+        if self._thread_followup_mode() != "agent":
+            return False
+        if self._slack_is_free_channel(channel_id):
+            return False
+        if not self._slack_require_mention():
+            return False
+        return self._in_bot_thread(
+            event_thread_ts, channel_id, user_id, is_thread_reply,
+            team_id=team_id or "", chat_type=self._session_chat_type(channel_id, is_dm))
+
+    async def _agent_followup_gate(
+            self, *, event: dict, channel_id: str, ts: str, event_thread_ts, team_id: str,
+            text: str, is_mentioned: bool, is_thread_reply: bool, user_id: str,
+            is_dm: bool) -> bool:
+        """Pre-turn gate for agent-mode follow-ups. False = drop here.
+
+        Two guards run, both fork behaviour:
+
+        1. Bot-ack circuit breaker — cap consecutive bot-originated turns per
+           thread so two agents cannot ping-pong acknowledgements forever. A
+           human turn resets the counter. ``_is_bot_authored_followup`` rather
+           than a bare ``bot_id`` check: Slack stamps ``bot_id`` on human posts
+           made through an app *user* token, which silenced a live thread on
+           the fourth message.
+        2. Jev triage (``agent/jev_triage.py``) — a typed classifier decides
+           silent / react / reply for ~$0.00002 and ~0.9s instead of a full LLM
+           turn (~$0.002-0.005, 1-5s) that could also decide to answer a
+           different conversation. Fail-open by design: disabled, slow,
+           erroring or unsure all return ``action=None`` and fall through to
+           the model path, so this can never silence the bot on its own.
+        """
+        if not self._agent_followup_applies(
+                event=event, channel_id=channel_id, event_thread_ts=event_thread_ts,
+                team_id=team_id, is_mentioned=is_mentioned,
+                is_thread_reply=is_thread_reply, user_id=user_id, is_dm=is_dm):
+            return True
+
+        is_bot_msg = self._is_bot_authored_followup(event)
+        breaker = getattr(self, "_followup_bot_turns", None)
+        if breaker is None:
+            breaker = self._followup_bot_turns = {}
+        if is_bot_msg:
+            breaker[event_thread_ts] = breaker.get(event_thread_ts, 0) + 1
+            if breaker[event_thread_ts] > 3:
+                logger.info(
+                    "[Slack] follow-up circuit-breaker tripped for thread %s", event_thread_ts)
+                return False
+            # Bound the dict like _mentioned_threads so bot-only threads (never
+            # reset by a human turn) cannot grow without limit.
+            if len(breaker) > self._MENTIONED_THREADS_MAX:
+                for stale in list(breaker)[:self._MENTIONED_THREADS_MAX // 2]:
+                    breaker.pop(stale, None)
+        else:
+            breaker.pop(event_thread_ts, None)  # a human turn resets the counter
+
+        if is_bot_msg:
+            # Bot-authored traffic keeps the model path: the fork deliberately
+            # spent a turn there so the ack-loop guard above stays exercised.
+            return True
+
+        try:
+            from agent.jev_triage import decide_followup, is_enabled, react_emoji
+
+            if not is_enabled():
+                return True
+            ctx = ""
+            try:
+                ctx = await self._fetch_thread_context(
+                    channel_id, event_thread_ts, ts, team_id=team_id or "", limit=6)
+            except Exception:
+                # Context is an accuracy nicety, not a gate. Deliberately not
+                # contextlib.suppress: an exception here is a code bug and must
+                # not be mistaken for a triage miss.
+                ctx = ""
+            decision = await asyncio.to_thread(
+                decide_followup, text, thread_context=ctx or "")
+            logger.info(
+                "[Slack] jev triage chat=%s ts=%s action=%s confidence=%s latency=%dms "
+                "tokens=%s (%s)",
+                channel_id, ts, decision.action, decision.confidence,
+                decision.latency_ms, decision.tokens, decision.reason)
+            if decision.action == "silent":
+                return False
+            if decision.action == "react":
+                if self._reactions_enabled():
+                    await self._add_reaction(channel_id, ts, react_emoji(), team_id or "")
+                return False
+        except Exception:
+            # warning, not debug: a swallowed failure here silently disabled the
+            # Jev path once already and nothing in the log showed it.
+            logger.warning("[Slack] jev triage failed; using model path", exc_info=True)
         return True
 
     def _normalize_changed_message(self, event: dict) -> Optional[dict]:
@@ -4411,13 +4598,13 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             return channel_context, thread_root_media_urls, thread_root_media_types
         has_active_thread_session = self._has_active_session_for_thread(
             channel_id=channel_id, thread_ts=event_thread_ts, user_id=user_id, team_id=team_id,
-            chat_type="dm" if is_dm else "group")
+            chat_type=self._session_chat_type(channel_id, is_dm))
 
         async def _fetch(**kw) -> None:
             nonlocal channel_context
             thread_context = await self._fetch_thread_context(
                 channel_id=channel_id, thread_ts=event_thread_ts, current_ts=ts, team_id=team_id,
-                chat_type="dm" if is_dm else "group", **kw)
+                chat_type=self._session_chat_type(channel_id, is_dm), **kw)
             if thread_context:
                 channel_context = thread_context
 
@@ -4741,6 +4928,14 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             event_thread_ts=event_thread_ts, user_id=user_id, team_id=team_id, is_dm=is_dm,
             force_process=force_process)):
             return
+        # Agent-mode follow-ups only: Jev triage / bot-ack breaker run before the
+        # ts is claimed, so a message we deliberately stay silent on cannot block
+        # a later "@bot" edit from summoning the bot.
+        if not await self._agent_followup_gate(
+                event=event, channel_id=channel_id, ts=ts, event_thread_ts=event_thread_ts,
+                team_id=team_id, text=text, is_mentioned=is_mentioned,
+                is_thread_reply=is_thread_reply, user_id=user_id, is_dm=is_dm):
+            return
         # Claim the message ts HERE: a link unfurl emits `message_changed` with a different event
         # ts, so only the `_processed_message_ts` guard stops a duplicate turn, and it must be set
         # before the slow enrichment awaits. Claiming before the filters would let an ignored
@@ -4782,6 +4977,14 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             msg_event.text = (
                 f"[Slack app context: user is viewing channel {context_channel_id}]\n\n"
                 f"{msg_event.text}")
+        if not (is_command_text or force_process) and self._agent_followup_applies(
+                event=event, channel_id=channel_id, event_thread_ts=event_thread_ts,
+                team_id=team_id, is_mentioned=is_mentioned,
+                is_thread_reply=is_thread_reply, user_id=user_id, is_dm=is_dm):
+            # The agent may answer with [[silent]] / [[react:emoji]]; reply_expected=False lets
+            # that stand and keeps the turn off the live stream, where the token would show.
+            msg_event.reply_expected = False
+            msg_event.text = f"{_FOLLOWUP_DECISION_PROMPT}\n\n{msg_event.text}"
         if ts:
             self._remember_processed_message_ts(ts)
         await self.handle_message(msg_event)
@@ -4805,7 +5008,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         source = self.build_source(
             chat_id=channel_id,
             chat_name=channel_name,
-            chat_type="dm" if is_dm else "group",
+            chat_type=self._session_chat_type(channel_id, is_dm),
             user_id=user_id,
             user_name=user_name,
             thread_id=thread_ts,
@@ -6209,7 +6412,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         if rejected and not is_dm:
             return
         source = self.build_source(
-            chat_id=channel_id, chat_type="dm" if is_dm else "group", user_id=user_id,
+            chat_id=channel_id, chat_type=self._session_chat_type(channel_id, is_dm),
+            user_id=user_id,
             thread_id=thread_id, scope_id=team_id or None)
         from gateway.platforms.base import resolve_channel_skills
         event = MessageEvent(
@@ -6352,6 +6556,81 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                 "set_session_metadata", channel_id, thread_ts, user_id, team_id, watermark_ts)
         except Exception:
             logger.debug("[Slack] Failed to persist thread watermark", exc_info=True)
+
+    def _thread_followup_mode(self) -> str:
+        """Thread follow-up mode: ``agent`` lets the model decide reply /
+        ``[[react:emoji]]`` / ``[[silent]]`` on non-mention follow-ups inside
+        threads the bot already participates in.
+
+        Default ``off`` preserves ``strict_mention``'s drop-non-mention
+        behaviour. ``slack.thread_followup_mode`` wins over
+        ``SLACK_THREAD_FOLLOWUP_MODE``.
+        """
+        configured = _extra_or_secret(
+            self.config.extra, "thread_followup_mode", "SLACK_THREAD_FOLLOWUP_MODE", "off")
+        return str(configured).lower().strip()
+
+    def _slack_known_human_ids(self) -> set:
+        """Human user IDs this bot serves, from the channel and DM allowlists.
+
+        Read through the scope-aware secret reader (not ``os.getenv``): under
+        multiplex a secondary profile must see ITS OWN allowlists, never the
+        launch process's — which holds the default profile's bridged values.
+        """
+        ids: set = set()
+        for var in ("SLACK_ALLOWED_USERS", "SLACK_DM_ALLOWED_USERS"):
+            raw = _get_scoped_secret(var, "") or ""
+            ids.update(part.strip() for part in str(raw).split(",") if part.strip())
+        return ids
+
+    def _is_bot_authored_followup(self, event: dict) -> bool:
+        """True when a thread follow-up was authored by a bot/app, not by a human.
+
+        ``bot_id`` is NOT proof that a bot wrote the message. Slack stamps it on
+        messages posted with an app's *user* token as well, and those carry the
+        human in ``user`` too. Measured 2026-09-19 in #agent-monitoring: a
+        user-token post arrived as ``user=U028TNBPA22 + bot_id=B0B1T07L1NG +
+        app_id=<this same app>``, the circuit-breaker counted it as a bot turn,
+        and the thread went silent on the fourth message — with no error, just
+        a bot that stops answering. A sender we know as a human is never bot
+        traffic, whatever Slack stamped on the envelope.
+        """
+        if event.get("subtype") == "bot_message":
+            return True
+        if not event.get("bot_id"):
+            return False
+        user_id = str(event.get("user") or "").strip()
+        if not user_id:
+            return True
+        if user_id in self._slack_known_human_ids():
+            return False
+        if str(_get_scoped_secret("SLACK_ALLOW_ALL_USERS", "") or "").strip().lower() in {"true", "1", "yes", "on"}:
+            return False
+        return True
+
+    def _in_bot_thread(self, event_thread_ts, channel_id, user_id, is_thread_reply,
+                       team_id: str = "", chat_type: str = "group") -> bool:
+        """True when this is a thread reply in a thread the bot started, was
+        @-mentioned in, or has an active session for.
+
+        ``team_id`` / ``chat_type`` are forwarded to the session lookup when the
+        caller has them: upstream's ``_has_active_session_for_thread`` builds the
+        session key from both, and MPIM channel IDs start with ``G`` so
+        ``chat_type`` must come from the event's ``channel_type``, never the
+        channel-ID prefix. Omitting them keeps the fork's 4-arg contract working
+        (the defaults match the DM/group case).
+        """
+        if not is_thread_reply or not event_thread_ts:
+            return False
+        if event_thread_ts in self._bot_message_ts or event_thread_ts in self._mentioned_threads:
+            return True
+        try:
+            return self._has_active_session_for_thread(
+                channel_id=channel_id, thread_ts=event_thread_ts, user_id=user_id,
+                team_id=team_id, chat_type=chat_type,
+            )
+        except Exception:
+            return False
 
     def _has_active_session_for_thread(
         self, channel_id: str, thread_ts: str, user_id: str, team_id: str = "", *,

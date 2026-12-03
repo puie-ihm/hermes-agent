@@ -502,6 +502,74 @@ def test_notifier_wakeup_uses_subscription_chat_type(tmp_path, monkeypatch):
     assert ":group:" not in wake_key
 
 
+def test_notifier_delivers_when_owning_profile_is_this_gateways_own_profile(
+    tmp_path, monkeypatch,
+):
+    """A dedicated single-profile gateway must deliver ITS OWN profile's subs.
+
+    ``hermes --profile front_external gateway run`` serves front_external out of
+    ``self.adapters``; ``_profile_adapters`` holds only SECONDARY (multiplex)
+    profiles and is empty in such a process. The fail-closed branch in
+    ``_adapters_for_profile`` must therefore not treat the process's own active
+    profile as an unregistered secondary profile.
+
+    Regression: upstream ab70551b3 ("fail-closed adapter resolution for
+    unregistered secondary profiles") made every profile-stamped lookup in a
+    non-default gateway return None. The notifier claimed each completion event
+    and immediately rewound the claim on every 5s tick, so kanban
+    completed/blocked wakes were never delivered — silently, with no WARNING and
+    no cursor movement. Observed in prod as front_external (Slack @fabboy) never
+    relaying a finished analyst answer back to the user.
+
+    v0.23.0 keeps this fork fix by a different route: ``_adapters_for_profile``
+    resolves a non-default profile against ``_primary_profile_name`` (captured at
+    construction) and falls back to ``self.adapters`` for the process's own
+    profile. This test pins that behaviour on the merged tree.
+
+    Mutation check: making ``_adapters_for_profile`` return ``{}`` for a
+    non-registry profile makes this test FAIL — nothing is sent and the
+    completed event stays unseen.
+    """
+    db_path = tmp_path / "own-profile.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    kb.init_db()
+
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="owned by this gateway", assignee="worker")
+        kbn.add_notify_sub(
+            conn, task_id=tid, platform="telegram", chat_id="chat-own",
+            notifier_profile="front_external",
+        )
+        kb.complete_task(conn, tid, summary="done")
+    finally:
+        conn.close()
+
+    own_adapter = RecordingAdapter()
+    runner = GatewayRunner.__new__(GatewayRunner)
+    runner._running = True
+    # A dedicated --profile gateway: its only adapter lives in `adapters`, and
+    # the secondary-profile registry is empty because multiplex never ran.
+    runner.adapters = {Platform.TELEGRAM: own_adapter}
+    runner._profile_adapters = {}
+    runner._kanban_sub_fail_counts = {}
+    # This process IS front_external.
+    runner._kanban_notifier_profile = "front_external"
+    monkeypatch.setattr(
+        GatewayRunner, "_active_profile_name", staticmethod(lambda: "front_external"),
+    )
+
+    asyncio.run(_run_one_notifier_tick(monkeypatch, runner))
+
+    assert len(own_adapter.sent) == 1, (
+        "A dedicated single-profile gateway must deliver its own profile's "
+        f"kanban notification; got {own_adapter.sent!r}"
+    )
+    assert own_adapter.sent[0]["chat_id"] == "chat-own"
+    # Claim held (not rewound) — the event is consumed, so no redelivery loop.
+    assert _unseen_terminal_events_for(tid, "chat-own") == []
+
+
 def _unseen_terminal_events_for(tid, chat_id):
     conn = kbc.connect()
     try:
@@ -796,3 +864,165 @@ def test_review_requested_does_not_wake_a_notify_only_subscription(
     assert adapter.handled == [], (
         "notify-only subscriptions must not be woken by a review handoff"
     )
+
+
+def _patch_kanban_config(monkeypatch, **overrides):
+    """Override ``kanban.*`` keys for one notifier tick.
+
+    The watcher reads config once at boot through ``hermes_cli.config.load_config``,
+    so the stub wraps the real loader and only rewrites the kanban section.
+    """
+    from hermes_cli import config as config_mod
+
+    real_load_config = config_mod.load_config
+
+    def fake_load_config(*args, **kwargs):
+        cfg = real_load_config(*args, **kwargs)
+        cfg = dict(cfg) if isinstance(cfg, dict) else {}
+        cfg["kanban"] = {**(cfg.get("kanban") or {}), **overrides}
+        return cfg
+
+    monkeypatch.setattr(config_mod, "load_config", fake_load_config)
+
+
+def test_notify_text_false_suppresses_ping_but_still_wakes(tmp_path, monkeypatch):
+    """``kanban.notify_text=false`` silences the visible ping, not the wake.
+
+    Buyer-facing profiles rely on this: the raw internal notification
+    ("✔ … Kanban … done — <worker summary>") must never land in a buyer DM,
+    but the completion wake has to fire so the creator relays a clean answer.
+    """
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "notify-text-off.db"))
+    kb.init_db()
+
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(
+            conn,
+            title="buyer relay",
+            assignee="worker",
+            session_id="agent:main:telegram:dm:chat-1",
+        )
+        kbn.add_notify_sub(
+            conn,
+            task_id=tid,
+            platform="telegram",
+            chat_id="chat-1",
+            chat_type="dm",
+            delivery_mode="notify+wake",
+        )
+        kb.complete_task(conn, tid, summary="internal detail: 3 seats quoted")
+    finally:
+        conn.close()
+
+    _patch_kanban_config(monkeypatch, notify_text=False)
+
+    adapter = RecordingAdapter()
+    asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
+
+    # The fixture renders the wake turn through adapter.handle_message, so a
+    # single handled event is the wake and `sent` staying empty is the gate.
+    assert adapter.sent == [], "notify_text=false must not post the raw notification text"
+    assert len(adapter.handled) == 1, "the completion wake must still fire"
+
+
+def test_notify_text_false_advances_the_cursor(tmp_path, monkeypatch):
+    """Suppressed pings must not be re-attempted on the next tick."""
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "notify-text-cursor.db"))
+    kb.init_db()
+    tid = _create_completed_subscription(summary="nothing to leak")
+
+    _patch_kanban_config(monkeypatch, notify_text=False)
+
+    adapter = RecordingAdapter()
+    runner = _make_runner(adapter)
+    asyncio.run(_run_one_notifier_tick(monkeypatch, runner))
+
+    assert adapter.sent == []
+    assert _unseen_terminal_events(tid) == [], (
+        "the cursor must advance past a suppressed ping or every tick retries it"
+    )
+
+
+def _spy_artifact_delivery(monkeypatch):
+    """Record ``_deliver_kanban_artifacts`` calls instead of hitting an adapter."""
+    calls = []
+
+    async def fake_deliver(self, *, adapter, chat_id, metadata, event_payload, task):
+        calls.append({"chat_id": chat_id, "event_payload": event_payload})
+
+    monkeypatch.setattr(GatewayRunner, "_deliver_kanban_artifacts", fake_deliver)
+    return calls
+
+
+def _completed_with_artifacts(tmp_path, name, summary, artifact_path):
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="ship it", assignee="worker")
+        kbn.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="chat-1")
+        kb.complete_task(
+            conn, tid, summary=summary, metadata={"artifacts": [str(artifact_path)]},
+        )
+        return tid
+    finally:
+        conn.close()
+
+
+def test_notifier_redacts_secrets_at_the_egress_boundary(tmp_path, monkeypatch):
+    """A worker-authored summary must never deliver a live credential to chat."""
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "redact-egress.db"))
+    kb.init_db()
+
+    secret = "sk-live-abc1234567890abcdefgh"
+    artifact = tmp_path / "report.txt"
+    artifact.write_text("x")
+    _completed_with_artifacts(
+        tmp_path, "redact", f"shipped; API_KEY={secret} used at build time", artifact,
+    )
+
+    adapter = RecordingAdapter()
+    asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
+
+    assert len(adapter.sent) == 1
+    text = adapter.sent[0]["text"]
+    assert secret not in text, "the notifier ping leaked a raw credential into the chat"
+    assert "***" in text, "expected the redaction marker where the credential was"
+
+
+def test_notify_artifact_uploads_false_skips_upload_but_keeps_text(
+    tmp_path, monkeypatch,
+):
+    """The upload gate closes file exfiltration without silencing the notification."""
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "no-artifacts.db"))
+    kb.init_db()
+
+    artifact = tmp_path / "deliverable.txt"
+    artifact.write_text("payload")
+    _completed_with_artifacts(tmp_path, "gate", f"done: {artifact}", artifact)
+
+    calls = _spy_artifact_delivery(monkeypatch)
+    _patch_kanban_config(monkeypatch, notify_artifact_uploads=False)
+
+    adapter = RecordingAdapter()
+    asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
+
+    assert calls == [], "notify_artifact_uploads=false must not upload worker-named files"
+    assert len(adapter.sent) == 1, "the text notification still fires"
+
+
+def test_notify_artifact_uploads_defaults_on(tmp_path, monkeypatch):
+    """Default config keeps uploading handoff artifacts (no behaviour change)."""
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "default-artifacts.db"))
+    kb.init_db()
+
+    artifact = tmp_path / "deliverable.txt"
+    artifact.write_text("payload")
+    _completed_with_artifacts(tmp_path, "default", f"done: {artifact}", artifact)
+
+    calls = _spy_artifact_delivery(monkeypatch)
+
+    adapter = RecordingAdapter()
+    asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
+
+    assert len(calls) == 1, "artifact delivery must stay enabled by default"
+    assert calls[0]["chat_id"] == "chat-1"

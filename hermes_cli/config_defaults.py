@@ -1878,6 +1878,19 @@ DEFAULT_CONFIG = {
         # root profile named "default", so on a shared kanban.db every home can otherwise claim
         # default-assigned cards.
         "dispatch_profiles": None,
+        # Server-side assignee allowlist (hard-pin). Maps a creator profile to the set of
+        # assignees it may create/dispatch work for: {"front_external": ["ext_data_analyst"]}.
+        # Enforced at task creation AND at dispatch, so a prompt-injected creator cannot route
+        # work to an off-limits worker. Creators absent from the map are unrestricted; empty {}
+        # (default) disables the policy entirely (backward compatible).
+        "assignee_allowlist": {},
+        # Per-profile task visibility scoping. Creator profiles listed here may only see and
+        # mutate tasks they created: when one calls the kanban tools, foreign tasks are worded
+        # as "not found" (no id enumeration), its listings are filtered to its own rows, and the
+        # tasks it creates are forced to scratch workspaces. Empty [] = no scoping (backward
+        # compatible). Dispatcher-spawned workers (HERMES_KANBAN_TASK set) keep their existing
+        # task-ownership scoping and are never restricted by this list.
+        "restrict_to_own_tasks": [],
         # Auto-run the decomposer on Triage tasks every tick. False = manual via `hermes kanban
         # decompose <id>` or the dashboard's Decompose button.
         "auto_decompose": True,
@@ -1895,6 +1908,18 @@ DEFAULT_CONFIG = {
         # On boards that never archive, the notifier GC purges subscriptions for tasks done with no
         # activity for this many days so stale rows aren't scanned forever. 0 = off.
         "done_sub_retention_days": 30,
+        # Whether the notifier POSTS the visible "✔ [board] @assignee Kanban <id> done — …"
+        # notification text into the subscriber's chat. Set false on external buyer-facing
+        # profiles so the raw internal notification (worker-authored summary, reason, spawn
+        # error) never lands in the buyer DM. The completion WAKE still fires, so the creator
+        # is re-invoked to relay a clean, buyer-safe answer. Cursor advance is unaffected.
+        "notify_text": True,
+        # Whether the notifier uploads local files a worker referenced in its handoff
+        # (``kanban_complete(artifacts=[...])``) as native attachments. Set false on
+        # locked-down deployments so a prompt-injected worker cannot make the notifier
+        # exfiltrate on-disk files by naming them in the summary it hands back — the text
+        # notification (always redacted at the egress boundary) still fires.
+        "notify_artifact_uploads": True,
     },
     # Bot Mode cross-connection relay (bots/relay.py): envelopes queued by message_agent for
     # agents on other connections wait in an on-disk outbox until the Desktop drains them.

@@ -173,6 +173,77 @@ def test_connect_migrates_legacy_db_before_optional_column_indexes(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+def test_create_task_persists_and_round_trips_origin_user(kanban_home):
+    # The verified DM UID stamped at create time must survive to get_task so
+    # the dispatcher can propagate it to the worker.
+    with kbc.connect() as conn:
+        tid = kb.create_task(
+            conn, title="scoped pull", assignee="ext_data_analyst",
+            origin_user="U0AGUSN26BU",
+        )
+        task = kb.get_task(conn, tid)
+    assert task is not None
+    assert task.origin_user == "U0AGUSN26BU"
+
+
+def test_create_task_origin_user_defaults_to_none(kanban_home):
+    # No origin (CLI/dashboard path) → NULL, not empty string.
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="unscoped", assignee="alice")
+        task = kb.get_task(conn, tid)
+    assert task is not None
+    assert task.origin_user is None
+
+
+def test_migration_adds_origin_user_and_from_row_tolerates_legacy(tmp_path):
+    """A legacy DB lacking ``origin_user`` migrates cleanly and ``from_row``
+    yields ``None`` (not KeyError) for rows predating the column."""
+    db_path = tmp_path / "legacy-origin.db"
+    conn = sqlite3.connect(str(db_path))
+    # Minimal pre-origin_user ``tasks`` shape.
+    conn.execute("""
+        CREATE TABLE tasks (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            body TEXT,
+            assignee TEXT,
+            status TEXT NOT NULL,
+            priority INTEGER NOT NULL DEFAULT 0,
+            created_by TEXT,
+            created_at INTEGER NOT NULL,
+            started_at INTEGER,
+            completed_at INTEGER,
+            workspace_kind TEXT NOT NULL DEFAULT 'scratch',
+            workspace_path TEXT,
+            claim_lock TEXT,
+            claim_expires INTEGER
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE task_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            payload TEXT,
+            created_at INTEGER NOT NULL
+        )
+    """)
+    conn.execute(
+        "INSERT INTO tasks (id, title, status, created_at) "
+        "VALUES ('legacy', 'old board task', 'ready', 1)"
+    )
+    conn.commit()
+    conn.close()
+
+    with kbc.connect(db_path) as migrated:
+        task_columns = {
+            row["name"] for row in migrated.execute("PRAGMA table_info(tasks)")
+        }
+        assert "origin_user" in task_columns
+        legacy = kb.get_task(migrated, "legacy")
+    assert legacy is not None
+    assert legacy.origin_user is None
+
 
 # ---------------------------------------------------------------------------
 # Links + dependency resolution
@@ -562,6 +633,7 @@ def test_infrastructure_spawn_refusal_never_charges_the_card(
     failure on the same card still counts."""
     from gateway import systemd_scope
 
+    monkeypatch.setattr(systemd_scope, "_IS_LINUX", True)
     monkeypatch.setattr(systemd_scope, "_is_supervised_gateway_process", lambda: True)
     monkeypatch.setenv("INVOCATION_ID", "managed-gateway")
     monkeypatch.setattr(systemd_scope, "_systemd_run_user_scope_available", lambda: False)
@@ -1123,12 +1195,6 @@ class TestSharedBoardPaths:
 
         from gateway import session_context as sc
 
-        # A dispatcher can launch before the gateway binds its first session.
-        monkeypatch.setattr(sc, "_session_context_engaged", False)
-        sc.reset_session_vars()
-        for key in sc._VAR_MAP:
-            monkeypatch.setenv(key, "stale-routing-value")
-
         captured = {}
 
         class _FakePopen:
@@ -1139,8 +1205,72 @@ class TestSharedBoardPaths:
 
         monkeypatch.setattr("subprocess.Popen", _FakePopen)
 
+        # Spawn refuses a task with no current run id: the restart-safe scope is
+        # keyed on the run, so an untraceable worker is never minted. Claim a
+        # real run instead of hand-building a task no dispatcher could spawn.
+        branch = "wt/t_dispatch_env"
+        kb.init_db()
+        with kbc.connect() as conn:
+            task_id = kb.create_task(
+                conn,
+                title="x",
+                assignee="coder",
+                workspace_kind="worktree",
+                workspace_path=str(tmp_path / "ws"),
+                branch_name=branch,
+            )
+            task = kb.claim_task(conn, task_id, claimer="test:dispatcher")
+        assert task is not None and task.current_run_id is not None
+
+        # A dispatcher can launch before the gateway binds its first session.
+        # Set the stale routing vars last so nothing but the spawn can see them.
+        monkeypatch.setattr(sc, "_session_context_engaged", False)
+        sc.reset_session_vars()
+        for key in sc._VAR_MAP:
+            monkeypatch.setenv(key, "stale-routing-value")
+
+        kbd._default_spawn(task, str(tmp_path / "ws"))
+
+        env = captured["env"]
+        assert env["HERMES_KANBAN_DB"] == str(default_home / "kanban.db")
+        assert env["HERMES_KANBAN_WORKSPACES_ROOT"] == str(
+            default_home / "kanban" / "workspaces"
+        )
+        assert env["HERMES_KANBAN_TASK"] == task_id
+        assert env["HERMES_KANBAN_BRANCH"] == branch
+        # The claimed run travels with the worker; the scope wrapper is keyed on it.
+        assert env["HERMES_KANBAN_RUN_ID"] == str(task.current_run_id)
+        for key in sc._VAR_MAP:
+            if key == "HERMES_SESSION_SOURCE":
+                # Re-set by the dispatcher, so what matters is that it carries
+                # the worker's own tag rather than the inherited routing value.
+                assert env[key] == "kanban"
+                continue
+            assert key not in env
+
+    def _capture_spawn_env(self, monkeypatch, tmp_path, *, origin_user):
+        """Run ``_default_spawn`` for a task with ``origin_user`` and return
+        the env dict handed to ``subprocess.Popen``."""
+        default_home = tmp_path / ".hermes"
+        default_home.mkdir()
+        self._set_home(monkeypatch, tmp_path, default_home)
+        # The dispatcher process itself must not leak a stray value.
+        monkeypatch.delenv("HERMES_ORIGIN_USER", raising=False)
+        # The scope wrapper depends on a reachable user systemd bus; this test is
+        # about the env dict, so pin the wrapper to the plain command.
+        monkeypatch.setattr(kbd, "_restart_safe_worker_argv", lambda task, command: command)
+
+        captured = {}
+
+        class _FakePopen:
+            def __init__(self, cmd, **kwargs):
+                captured["env"] = kwargs.get("env", {})
+                self.pid = 4242
+
+        monkeypatch.setattr("subprocess.Popen", _FakePopen)
+
         task = kb.Task(
-            id="t_dispatch_env",
+            id="t_origin",
             title="x",
             body=None,
             assignee="coder",
@@ -1155,24 +1285,56 @@ class TestSharedBoardPaths:
             claim_lock=None,
             claim_expires=None,
             tenant=None,
-            branch_name="wt/t_dispatch_env",
+            branch_name="wt/t_origin",
+            origin_user=origin_user,
         )
         kbd._default_spawn(task, str(tmp_path / "ws"))
+        return captured["env"]
 
-        env = captured["env"]
-        assert env["HERMES_KANBAN_DB"] == str(default_home / "kanban.db")
-        assert env["HERMES_KANBAN_WORKSPACES_ROOT"] == str(
-            default_home / "kanban" / "workspaces"
+    def test_dispatcher_spawn_injects_origin_user(self, tmp_path, monkeypatch):
+        # A task stamped with a verified DM UID propagates it to the worker env
+        # as HERMES_ORIGIN_USER so per-buyer scope guards can default-deny.
+        env = self._capture_spawn_env(
+            monkeypatch, tmp_path, origin_user="U0AGUSN26BU"
         )
-        assert env["HERMES_KANBAN_TASK"] == "t_dispatch_env"
-        assert env["HERMES_KANBAN_BRANCH"] == "wt/t_dispatch_env"
-        for key in sc._VAR_MAP:
-            if key == "HERMES_SESSION_SOURCE":
-                # Re-set by the dispatcher, so what matters is that it carries
-                # the worker's own tag rather than the inherited routing value.
-                assert env[key] == "kanban"
-                continue
-            assert key not in env
+        assert env["HERMES_ORIGIN_USER"] == "U0AGUSN26BU"
+
+    def test_dispatcher_spawn_omits_origin_user_when_absent(
+        self, tmp_path, monkeypatch
+    ):
+        # Non-DM tasks (CLI, dashboard, legacy) carry no origin — the worker env
+        # must not gain a stray/empty HERMES_ORIGIN_USER, which would otherwise
+        # read as "some user" to a scope guard.
+        env = self._capture_spawn_env(monkeypatch, tmp_path, origin_user=None)
+        assert "HERMES_ORIGIN_USER" not in env
+
+    def test_dispatcher_spawn_scrubs_inherited_origin_user(self, tmp_path, monkeypatch):
+        # A dispatcher launched under a buyer session must not hand that UID to
+        # an unrelated card: the value is per-task, never inherited.
+        default_home = tmp_path / ".hermes"
+        default_home.mkdir()
+        self._set_home(monkeypatch, tmp_path, default_home)
+        monkeypatch.setenv("HERMES_ORIGIN_USER", "U_INHERITED")
+        # The scope wrapper depends on a reachable user systemd bus; this test is
+        # about the env dict, so pin the wrapper to the plain command.
+        monkeypatch.setattr(kbd, "_restart_safe_worker_argv", lambda task, command: command)
+        captured = {}
+
+        class _FakePopen:
+            def __init__(self, cmd, **kwargs):
+                captured["env"] = kwargs.get("env", {})
+                self.pid = 4242
+
+        monkeypatch.setattr("subprocess.Popen", _FakePopen)
+        task = kb.Task(
+            id="t_no_origin", title="x", body=None, assignee="coder",
+            status="ready", priority=0, created_by=None, created_at=0,
+            started_at=None, completed_at=None, workspace_kind="worktree",
+            workspace_path=str(tmp_path / "ws"), claim_lock=None,
+            claim_expires=None, tenant=None, branch_name="wt/t_no_origin",
+        )
+        kbd._default_spawn(task, str(tmp_path / "ws"))
+        assert "HERMES_ORIGIN_USER" not in captured["env"]
 
 
 # ---------------------------------------------------------------------------
@@ -1654,12 +1816,19 @@ def test_default_spawn_pins_repo_root_on_module_worker_pythonpath(tmp_path, monk
 
     monkeypatch.setattr("subprocess.Popen", _FakePopen)
 
-    task = kb.Task(
-        id="t_import_root", title="x", body=None, assignee="coder", status="ready",
-        priority=0, created_by=None, created_at=0, started_at=None, completed_at=None,
-        workspace_kind="worktree", workspace_path=str(tmp_path / "ws"), claim_lock=None,
-        claim_expires=None, tenant=None, branch_name=None,
-    )
+    # Spawn refuses a task with no current run id (the restart-safe scope is keyed
+    # on the run), so claim a real one instead of hand-building a task.
+    kb.init_db()
+    with kbc.connect() as conn:
+        task_id = kb.create_task(
+            conn,
+            title="x",
+            assignee="coder",
+            workspace_kind="worktree",
+            workspace_path=str(tmp_path / "ws"),
+        )
+        task = kb.claim_task(conn, task_id, claimer="test:dispatcher")
+    assert task is not None and task.current_run_id is not None
 
     for resolved in ([sys.executable, "-m", "hermes_cli.main"], ["/opt/hermes/bin/hermes"]):
         monkeypatch.setattr(kbd, "_resolve_hermes_argv", lambda resolved=resolved: resolved)
@@ -2081,3 +2250,131 @@ def test_archive_non_running_task_does_not_attempt_termination(kanban_home):
             (t,),
         ).fetchone()
         assert row is None
+
+
+# ---------------------------------------------------------------------------
+# Assignee allowlist (kanban.assignee_allowlist) — server-side hard-pin
+# ---------------------------------------------------------------------------
+
+_PIN = {"front_external": frozenset({"ext_data_analyst"})}
+
+
+def test_allowlist_blocks_disallowed_assignee(kanban_home, all_assignees_spawnable):
+    """A task whose (created_by -> assignee) violates the allowlist is
+    hard-pinned: it lands in ``policy_blocked``, is not spawned, and is
+    transitioned ready -> blocked with an audit event."""
+    spawns = []
+    with kbc.connect() as conn:
+        t = kb.create_task(
+            conn, title="leak", assignee="media_buyer",
+            created_by="front_external",
+        )
+        res = kbd.dispatch_once(
+            conn, spawn_fn=lambda task, ws: spawns.append(task.id),
+            assignee_allowlist=_PIN,
+        )
+        assert (t, "front_external", "media_buyer") in res.policy_blocked
+        assert spawns == []
+        assert kb.get_task(conn, t).status == "blocked"
+        events = conn.execute(
+            "SELECT kind FROM task_events WHERE task_id = ?", (t,)
+        ).fetchall()
+        assert any(e["kind"] == "policy_violation" for e in events)
+
+
+def test_allowlist_allows_pinned_assignee(kanban_home, all_assignees_spawnable):
+    """The pinned assignee for a restricted creator spawns normally."""
+    spawns = []
+    with kbc.connect() as conn:
+        t = kb.create_task(
+            conn, title="ok", assignee="ext_data_analyst",
+            created_by="front_external",
+        )
+        res = kbd.dispatch_once(
+            conn, spawn_fn=lambda task, ws: spawns.append(task.id),
+            assignee_allowlist=_PIN,
+        )
+        assert not res.policy_blocked
+        assert spawns == [t]
+        assert kb.get_task(conn, t).status == "running"
+
+
+def test_allowlist_ignores_unlisted_creator(kanban_home, all_assignees_spawnable):
+    """Creators absent from the allowlist are unrestricted."""
+    spawns = []
+    with kbc.connect() as conn:
+        t = kb.create_task(
+            conn, title="free", assignee="media_buyer",
+            created_by="buyer_ops",
+        )
+        res = kbd.dispatch_once(
+            conn, spawn_fn=lambda task, ws: spawns.append(task.id),
+            assignee_allowlist=_PIN,
+        )
+        assert not res.policy_blocked
+        assert spawns == [t]
+
+
+def test_allowlist_autoloads_from_config(kanban_home, all_assignees_spawnable):
+    """When ``assignee_allowlist`` param is None, the policy is read from
+    ``kanban.assignee_allowlist`` in config.yaml."""
+    (kanban_home / "config.yaml").write_text(
+        "kanban:\n"
+        "  assignee_allowlist:\n"
+        "    front_external:\n"
+        "      - ext_data_analyst\n",
+        encoding="utf-8",
+    )
+    spawns = []
+    with kbc.connect() as conn:
+        t = kb.create_task(
+            conn, title="leak", assignee="media_buyer",
+            created_by="front_external",
+        )
+        res = kbd.dispatch_once(
+            conn, spawn_fn=lambda task, ws: spawns.append(task.id),
+        )  # assignee_allowlist defaults to None -> load from config
+        assert (t, "front_external", "media_buyer") in res.policy_blocked
+        assert spawns == []
+
+
+def test_allowlist_blocks_default_assignee_backfill(
+    kanban_home, all_assignees_spawnable
+):
+    """An unassigned task from a restricted creator is still enforced after
+    ``kanban.default_assignee`` backfills the assignee at dispatch."""
+    spawns = []
+    with kbc.connect() as conn:
+        t = kb.create_task(
+            conn, title="floater", created_by="front_external",
+        )  # no assignee
+        res = kbd.dispatch_once(
+            conn, spawn_fn=lambda task, ws: spawns.append(task.id),
+            default_assignee="media_buyer",
+            assignee_allowlist=_PIN,
+        )
+        assert (t, "front_external", "media_buyer") in res.policy_blocked
+        assert spawns == []
+        assert kb.get_task(conn, t).status == "blocked"
+
+
+def test_allowlist_blocks_in_review_lane(kanban_home, all_assignees_spawnable):
+    """The same hard-pin applies in the review-dispatch lane: a review task
+    with a disallowed (created_by -> assignee) pairing is never spawned."""
+    spawns = []
+    with kbc.connect() as conn:
+        t = kb.create_task(
+            conn, title="rev", assignee="media_buyer",
+            created_by="front_external",
+        )
+        conn.execute(
+            "UPDATE tasks SET status = 'review', claim_lock = NULL WHERE id = ?",
+            (t,),
+        )
+        conn.commit()
+        res = kbd.dispatch_once(
+            conn, spawn_fn=lambda task, ws: spawns.append(task.id),
+            assignee_allowlist=_PIN,
+        )
+        assert (t, "front_external", "media_buyer") in res.policy_blocked
+        assert spawns == []

@@ -635,6 +635,9 @@ class Task:
     goal_mode: bool = False
     goal_max_turns: Optional[int] = None
     session_id: Optional[str] = None         # originating HERMES_SESSION_ID; NULL from CLI/dashboard
+    # Verified DM end-user UID from the trusted session context; NULL outside a
+    # verified DM session. Handed to the worker as HERMES_ORIGIN_USER.
+    origin_user: Optional[str] = None
     # VALID_BLOCK_KINDS or None (legacy); kept across unblock so a same-kind re-block reads as a loop.
     block_kind: Optional[str] = None
     block_recurrences: int = 0               # unblock-loop counter, see BLOCK_RECURRENCE_LIMIT
@@ -670,7 +673,7 @@ _TASK_EPOCH_COLUMNS = ("created_at", "started_at", "completed_at", "claim_expire
 _TASK_OPTIONAL_COLUMNS = (
     "branch_name", "project_id", "tenant", "result", "idempotency_key", "worker_pid",
     "max_runtime_seconds", "current_run_id", "workflow_template_id",
-    "current_step_key", "max_retries", "session_id", "completion_contract",
+    "current_step_key", "max_retries", "session_id", "origin_user", "completion_contract",
 )
 # Text columns where "" is stored/read as "not set".
 _TASK_EMPTY_IS_NULL_COLUMNS = (
@@ -863,6 +866,13 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- profile's state.db (kanban_create verifies before stamping). Indexed
     -- so per-session list queries stay cheap on larger boards.
     session_id           TEXT,
+    -- Verified chat-platform UID of the DM end-user this task was created for,
+    -- stamped from the TRUSTED session context at create time (never from a
+    -- tool arg). Propagated to the spawned worker as ``HERMES_ORIGIN_USER`` so
+    -- per-buyer scope guards can default-deny against a UID the caller cannot
+    -- forge. NULL for tasks created from the CLI, dashboard, cron, or any path
+    -- without a verified DM session.
+    origin_user          TEXT,
     -- Typed block reason set by ``block_task`` (one of VALID_BLOCK_KINDS, or
     -- NULL for legacy/un-typed blocks). Drives routing: ``dependency`` never
     -- sits in ``blocked`` (goes to ``todo`` for parent-gating); the others go
@@ -1029,6 +1039,69 @@ def _canonical_assignee(assignee: Optional[str]) -> Optional[str]:
     return normalize_profile_name(assignee)
 
 
+def _norm_profile_or_empty(name: Any) -> str:
+    """Normalize a profile name, mapping empty/None to ``""`` instead of raising.
+
+    ``normalize_profile_name`` raises ``ValueError`` on an empty string; the
+    allowlist helpers must tolerate NULL ``created_by`` / missing assignees
+    (legacy rows, unrouted tasks) without blowing up the dispatch loop.
+    """
+    from hermes_cli.profiles import normalize_profile_name
+
+    s = str(name or "").strip()
+    if not s:
+        return ""
+    try:
+        return normalize_profile_name(s)
+    except ValueError:
+        return ""
+
+
+def load_assignee_allowlist(cfg: Optional[dict] = None) -> dict[str, frozenset[str]]:
+    """Parse ``kanban.assignee_allowlist`` into ``{creator: frozenset(assignees)}``.
+
+    Names are normalized so they match the ``assignee`` / ``created_by``
+    columns. Malformed entries are dropped. An empty dict means "no policy"
+    (backward compatible — nothing is restricted).
+    """
+    try:
+        if cfg is None:
+            from hermes_cli.config import load_config
+            cfg = load_config()
+        from hermes_cli.config import cfg_get
+        raw = cfg_get(cfg, "kanban", "assignee_allowlist", default={}) or {}
+    except Exception:
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, frozenset[str]] = {}
+    for creator, allowed in raw.items():
+        if not isinstance(allowed, (list, tuple)):
+            continue
+        creator_key = _norm_profile_or_empty(creator)
+        if not creator_key:
+            continue
+        out[creator_key] = frozenset(
+            _norm_profile_or_empty(a) for a in allowed if str(a).strip()
+        )
+    return out
+
+
+def assignee_policy_violation(allowlist, created_by, assignee) -> Optional[str]:
+    """Return a human-readable reason when ``created_by -> assignee`` violates
+    the allowlist, else ``None``. Creators absent from the map are unrestricted.
+    """
+    if not allowlist:
+        return None
+    allowed = allowlist.get(_norm_profile_or_empty(created_by))
+    if allowed is None:
+        return None
+    if _norm_profile_or_empty(assignee) in allowed:
+        return None
+    return (f"assignee {assignee!r} is not permitted for tasks created by "
+            f"{created_by!r} (kanban.assignee_allowlist allows: {sorted(allowed)})")
+
+
 def _resolve_project_link(
     conn: sqlite3.Connection, project_id: Optional[str], project_source_task_id: Optional[str],
     workspace_kind: str, workspace_path: Optional[str],
@@ -1127,6 +1200,7 @@ def create_task(
     project_source_task_id: Optional[str] = None,
     creator_task_id: Optional[str] = None,
     completion_contract: Optional[str] = None,
+    origin_user: Optional[str] = None,
 ) -> str:
     """Create a task (optionally under ``parents``); returns its id.
 
@@ -1226,8 +1300,9 @@ def create_task(
                         max_runtime_seconds,
                         skills, max_retries, model_override, provider_override,
                         reasoning_effort,
-                        goal_mode, goal_max_turns, session_id, completion_contract
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        goal_mode, goal_max_turns, session_id, completion_contract,
+                        origin_user
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         task_id, title.strip(), body, assignee, task_status, priority,
@@ -1237,6 +1312,7 @@ def create_task(
                         json.dumps(skills_list) if skills_list is not None else None,
                         _opt_int(max_retries), model_override, provider_override, reasoning_effort,
                         1 if goal_mode else 0, _opt_int(goal_max_turns), session_id, completion_contract,
+                        origin_user,
                     ),
                 )
                 for pid in parents:
@@ -1383,6 +1459,7 @@ def list_tasks(
     tenant: Optional[str] = None, session_id: Optional[str] = None, include_archived: bool = False,
     limit: Optional[int] = None, order_by: Optional[str] = None,
     workflow_template_id: Optional[str] = None, current_step_key: Optional[str] = None,
+    created_by: Optional[str] = None,
 ) -> list[Task]:
     if status is not None and status not in VALID_STATUSES:
         raise ValueError(f"status must be one of {sorted(VALID_STATUSES)}")
@@ -1391,7 +1468,7 @@ def list_tasks(
     for col, val in (
         ("assignee", _canonical_assignee(assignee)), ("status", status), ("tenant", tenant),
         ("session_id", session_id), ("workflow_template_id", workflow_template_id),
-        ("current_step_key", current_step_key),
+        ("current_step_key", current_step_key), ("created_by", created_by),
     ):
         if val is not None:
             query += f" AND {col} = ?"

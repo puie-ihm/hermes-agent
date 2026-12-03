@@ -1189,6 +1189,150 @@ def test_create_does_not_subscribe_in_cli_session(monkeypatch, worker_env):
     assert _list_subs_for_task(d["task_id"]) == []
 
 
+def test_create_stamps_origin_user_from_session(monkeypatch, worker_env):
+    """The verified DM end-user UID is stamped onto the task from the trusted
+    session context (HERMES_SESSION_USER_ID), so per-buyer scope guards in the
+    spawned worker can default-deny against a UID the caller cannot forge."""
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from gateway import session_context as sc
+
+    sc.set_session_vars(user_id="U0AGUSN26BU")
+    try:
+        out = kt._handle_create({
+            "title": "scoped pull",
+            "assignee": "peer",
+            "parents": [worker_env],
+        })
+    finally:
+        sc.reset_session_vars()
+    d = json.loads(out)
+    assert d["ok"] is True
+    conn = kbc.connect()
+    try:
+        new_task = kb.get_task(conn, d["task_id"])
+        assert new_task.origin_user == "U0AGUSN26BU"
+    finally:
+        conn.close()
+
+
+def test_create_ignores_origin_user_tool_arg(monkeypatch, worker_env):
+    """Security invariant: origin_user has NO caller-controlled write path.
+    Even if a (prompt-injected) caller smuggles an ``origin_user`` field into
+    the tool args, the forged UID must never reach the DB — only the trusted
+    session UID is stamped. Guards against schema drift re-opening a forge."""
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from gateway import session_context as sc
+
+    sc.set_session_vars(user_id="U035BS4L61Z")  # trusted (head)
+    try:
+        out = kt._handle_create({
+            "title": "forge attempt",
+            "assignee": "peer",
+            "parents": [worker_env],
+            "origin_user": "U0AGUSN26BU",  # spoofed low-scope buyer — MUST be ignored
+        })
+    finally:
+        sc.reset_session_vars()
+    d = json.loads(out)
+    conn = kbc.connect()
+    try:
+        if d.get("ok") is True:
+            new_task = kb.get_task(conn, d["task_id"])
+            assert new_task is not None
+            # The trusted session UID wins; the smuggled arg never reaches the DB.
+            assert new_task.origin_user == "U035BS4L61Z"
+        else:
+            # v0.23.0 rejects an undeclared arg before any write — stricter than
+            # the fork's silent-ignore contract, same guarantee.
+            assert "unknown parameter" in json.dumps(d), d
+            forged = conn.execute(
+                "SELECT id FROM tasks WHERE origin_user = ?", ("U0AGUSN26BU",)
+            ).fetchall()
+            assert forged == []
+    finally:
+        conn.close()
+
+
+def test_create_origin_user_absent_without_session_user(monkeypatch, worker_env):
+    """No verified DM session (CLI/dashboard/cron) → origin_user stays NULL,
+    even if the caller supplies an ``origin_user`` arg. A missing origin must
+    never fall back to a caller-supplied value."""
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from gateway import session_context as sc
+
+    # Bind the session context with an empty user_id so the os.environ fallback
+    # is suppressed — this is the "no verified DM user" state.
+    sc.set_session_vars(user_id="")
+    try:
+        out = kt._handle_create({
+            "title": "cli create",
+            "assignee": "peer",
+            "parents": [worker_env],
+            "origin_user": "U0AGUSN26BU",  # supplied but must be ignored
+        })
+    finally:
+        sc.reset_session_vars()
+    d = json.loads(out)
+    conn = kbc.connect()
+    try:
+        if d.get("ok") is True:
+            new_task = kb.get_task(conn, d["task_id"])
+            assert new_task is not None
+            assert new_task.origin_user is None
+        else:
+            assert "unknown parameter" in json.dumps(d), d
+            forged = conn.execute(
+                "SELECT id FROM tasks WHERE origin_user IS NOT NULL"
+            ).fetchall()
+            assert forged == []
+    finally:
+        conn.close()
+
+
+def test_create_inherits_origin_user_from_creating_task(monkeypatch, worker_env):
+    """A dispatcher-spawned worker creating a child inherits the owning task's
+    durable origin: the buyer scope survives fan-out even though the worker
+    process holds no verified DM session of its own."""
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from gateway import session_context as sc
+
+    conn = kbc.connect()
+    try:
+        conn.execute(
+            "UPDATE tasks SET origin_user = ? WHERE id = ?",
+            ("U0AGUSN26BU", worker_env),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    sc.set_session_vars(user_id="")
+    try:
+        out = kt._handle_create({
+            "title": "child of a buyer task",
+            "assignee": "peer",
+            "parents": [worker_env],
+        })
+    finally:
+        sc.reset_session_vars()
+    d = json.loads(out)
+    assert d["ok"] is True
+    conn = kbc.connect()
+    try:
+        new_task = kb.get_task(conn, d["task_id"])
+        assert new_task.origin_user == "U0AGUSN26BU"
+    finally:
+        conn.close()
+
+
 def test_create_tui_subscription_binds_to_live_session_after_compaction_fork(monkeypatch, worker_env, tmp_path):
     """#110068: the inherited HERMES_SESSION_KEY can name a session already superseded
     by a compaction fork. Auto-subscribe must bind to the live continuation tip resolved
@@ -1539,3 +1683,238 @@ class TestDefaultTaskId:
         assert kt._default_task_id("") == worker_env
         assert kt._default_task_id("   ") == worker_env
         assert kt._default_task_id(None) == worker_env
+
+
+# ---------------------------------------------------------------------------
+# Per-profile task visibility scoping (kanban.restrict_to_own_tasks)
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def restricted_env(monkeypatch, tmp_path):
+    """A visibility-restricted creator (``front_external``) plus a foreign
+    task it did NOT create. Restriction is opted in via the env flag."""
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_PROFILE", "front_external")
+    monkeypatch.setenv("HERMES_KANBAN_RESTRICT_TO_OWN", "1")
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
+    from pathlib import Path as _Path
+    monkeypatch.setattr(_Path, "home", lambda: tmp_path)
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    kb._INITIALIZED_PATHS.clear()
+    kb.init_db()
+    conn = kbc.connect()
+    try:
+        foreign = kb.create_task(
+            conn, title="foreign", assignee="media_buyer",
+            created_by="buyer_ops",
+        )
+        own = kb.create_task(
+            conn, title="own", assignee="ext_data_analyst",
+            created_by="front_external",
+        )
+    finally:
+        conn.close()
+    return {"home": home, "foreign": foreign, "own": own}
+
+
+def test_restricted_cannot_show_foreign(restricted_env):
+    from tools import kanban_tools as kt
+    out = kt._handle_show({"task_id": restricted_env["foreign"]})
+    d = json.loads(out)
+    assert d.get("error"), f"expected not-found, got {d}"
+    assert "not found" in d["error"]
+    # Own task is still visible.
+    own = json.loads(kt._handle_show({"task_id": restricted_env["own"]}))
+    assert own.get("task", {}).get("id") == restricted_env["own"]
+
+
+def test_restricted_list_filters_to_own(restricted_env):
+    from tools import kanban_tools as kt
+    out = kt._handle_list({"limit": 50})
+    d = json.loads(out)
+    ids = [t["id"] for t in d["tasks"]]
+    assert restricted_env["own"] in ids
+    assert restricted_env["foreign"] not in ids
+
+
+@pytest.mark.parametrize("tool", ["comment", "block", "unblock", "complete", "link"])
+def test_restricted_cannot_mutate_foreign(restricted_env, tool):
+    from tools import kanban_tools as kt
+    foreign = restricted_env["foreign"]
+    if tool == "comment":
+        out = kt._handle_comment({"task_id": foreign, "body": "hi"})
+    elif tool == "block":
+        out = kt._handle_block({"task_id": foreign, "reason": "x"})
+    elif tool == "unblock":
+        out = kt._handle_unblock({"task_id": foreign})
+    elif tool == "complete":
+        out = kt._handle_complete({"task_id": foreign, "summary": "done"})
+    else:  # link
+        out = kt._handle_link({
+            "parent_id": foreign, "child_id": restricted_env["own"],
+        })
+    d = json.loads(out)
+    assert d.get("error"), f"expected not-found for {tool}, got {d}"
+    assert "not found" in d["error"]
+
+
+def test_restricted_heartbeat_foreign_is_not_found(restricted_env):
+    """``kanban_heartbeat`` must not become a liveness/enumeration oracle: a
+    restricted creator probing a foreign task id gets the same not-found
+    wording as a genuinely missing task, and cannot heartbeat it."""
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    out = kt._handle_heartbeat({"task_id": restricted_env["foreign"]})
+    d = json.loads(out)
+    assert d.get("error"), f"expected not-found, got {d}"
+    assert "not found" in d["error"]
+    # Own task still heartbeats — the guard lets the real owner through. Claim
+    # it first so it's in the running state a heartbeat requires.
+    conn = kbc.connect()
+    try:
+        kb.claim_task(conn, restricted_env["own"])
+    finally:
+        conn.close()
+    own = json.loads(kt._handle_heartbeat({"task_id": restricted_env["own"]}))
+    assert own.get("ok") is True, f"expected own heartbeat to succeed, got {own}"
+
+
+def test_restricted_create_rejects_foreign_parents(restricted_env, monkeypatch):
+    from tools import kanban_tools as kt
+    out = kt._handle_create({
+        "title": "child", "assignee": "ext_data_analyst",
+        "parents": [restricted_env["foreign"]],
+    })
+    d = json.loads(out)
+    assert d.get("error"), f"expected rejection, got {d}"
+    assert "not found" in d["error"]
+
+
+def test_restricted_create_forces_scratch(restricted_env):
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    out = kt._handle_create({
+        "title": "pinned", "assignee": "ext_data_analyst",
+        "workspace_kind": "dir", "workspace_path": "/etc",
+    })
+    d = json.loads(out)
+    assert d.get("ok") is True, f"expected success, got {d}"
+    conn = kbc.connect()
+    try:
+        task = kb.get_task(conn, d["task_id"])
+    finally:
+        conn.close()
+    assert task.workspace_kind == "scratch"
+    assert not task.workspace_path
+
+
+def test_restriction_via_config_list(monkeypatch, tmp_path):
+    """Restriction can be driven by the config list instead of the env flag."""
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_PROFILE", "front_external")
+    monkeypatch.delenv("HERMES_KANBAN_RESTRICT_TO_OWN", raising=False)
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
+    from pathlib import Path as _Path
+    monkeypatch.setattr(_Path, "home", lambda: tmp_path)
+    (home / "config.yaml").write_text(
+        "kanban:\n  restrict_to_own_tasks:\n    - front_external\n",
+        encoding="utf-8",
+    )
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    kb._INITIALIZED_PATHS.clear()
+    kb.init_db()
+    conn = kbc.connect()
+    try:
+        foreign = kb.create_task(
+            conn, title="foreign", assignee="media_buyer",
+            created_by="buyer_ops",
+        )
+    finally:
+        conn.close()
+    from tools import kanban_tools as kt
+    d = json.loads(kt._handle_show({"task_id": foreign}))
+    assert d.get("error") and "not found" in d["error"]
+
+
+def test_worker_env_not_restricted(monkeypatch, tmp_path):
+    """A dispatcher-spawned worker (HERMES_KANBAN_TASK set) is never subject
+    to the visibility restriction — its existing task-ownership scoping
+    applies instead."""
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_PROFILE", "front_external")
+    monkeypatch.setenv("HERMES_KANBAN_RESTRICT_TO_OWN", "1")
+    from pathlib import Path as _Path
+    monkeypatch.setattr(_Path, "home", lambda: tmp_path)
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    kb._INITIALIZED_PATHS.clear()
+    kb.init_db()
+    conn = kbc.connect()
+    try:
+        foreign = kb.create_task(
+            conn, title="foreign", assignee="media_buyer",
+            created_by="buyer_ops",
+        )
+    finally:
+        conn.close()
+    monkeypatch.setenv("HERMES_KANBAN_TASK", foreign)
+    from tools import kanban_tools as kt
+    assert kt._restricted_creator() is None
+    d = json.loads(kt._handle_show({"task_id": foreign}))
+    assert d.get("task", {}).get("id") == foreign
+
+
+# ---------------------------------------------------------------------------
+# Assignee allowlist (kanban.assignee_allowlist) — creation-time hard-pin
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def front_env(monkeypatch, tmp_path):
+    """Simulate a restricted creator profile (``front_external``) whose
+    config hard-pins it to a single assignee."""
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_PROFILE", "front_external")
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
+    from pathlib import Path as _Path
+    monkeypatch.setattr(_Path, "home", lambda: tmp_path)
+    (home / "config.yaml").write_text(
+        "kanban:\n"
+        "  assignee_allowlist:\n"
+        "    front_external:\n"
+        "      - ext_data_analyst\n",
+        encoding="utf-8",
+    )
+    from hermes_cli import kanban_db as kb
+    kb._INITIALIZED_PATHS.clear()
+    kb.init_db()
+    return home
+
+
+def test_create_rejects_disallowed_assignee(front_env):
+    from tools import kanban_tools as kt
+    out = kt._handle_create({"title": "leak", "assignee": "media_buyer"})
+    d = json.loads(out)
+    assert d.get("error"), f"expected rejection, got {d}"
+    assert "not permitted" in d["error"]
+
+
+def test_create_allows_pinned_assignee(front_env):
+    from tools import kanban_tools as kt
+    out = kt._handle_create({"title": "ok", "assignee": "ext_data_analyst"})
+    d = json.loads(out)
+    assert d.get("ok") is True, f"expected success, got {d}"

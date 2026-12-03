@@ -322,7 +322,10 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         # stream, never the projected block). getattr: a partial test runner has no resolver → stream.
         _resolve_reasoning = getattr(self._runner, "_show_reasoning_for_source", None)
         _reasoning_leads = bool(_resolve_reasoning(ctx.source)) if callable(_resolve_reasoning) else False
+        # reply_expected=False: the reply may be a silence/decision token (Slack [[silent]] /
+        # [[react:]]) that is only recognised whole, and native Slack streams cannot be retracted.
         want_stream_deltas = (not held and not ctx.scheduled_heartbeat and not _reasoning_leads
+                              and ctx.reply_expected is not False
                               and scfg.enabled_for(plat_streaming))
         # A finite (`-z`, `chat -q`) viewer prints only the terminal reply, like the classic quiet
         # CLI that never wired commentary. Commentary it cannot see must not be recorded as a

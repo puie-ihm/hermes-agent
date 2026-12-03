@@ -1357,6 +1357,13 @@ def _maybe_auto_subscribe(conn: Any, task_id: str) -> bool:
                and (sub["thread_id"] or "") == (target["thread_id"] or "")
                for sub in _kbn.list_notify_subs(conn, task_id)):
             return True
+        if target["platform"] == "slack" and target.get("thread_id") and cfg_get(
+            load_config(), "kanban", "slack_progress_card", default=False,
+        ):
+            target["delivery_metadata"] = {
+                **(target.get("delivery_metadata") or {}),
+                "kanban_progress_root": task_id,
+            }
         _kbn.add_notify_sub(conn, task_id=task_id, **target)
         return True
     except Exception as _exc:

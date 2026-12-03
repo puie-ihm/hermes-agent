@@ -334,9 +334,14 @@ class _Collector:
             conn, task_id=sub["task_id"], platform=sub["platform"], chat_id=sub["chat_id"],
             thread_id=sub.get("thread_id") or "", kinds=TERMINAL_KINDS,
         )
-        if not events:
+        from gateway.kanban_slack_progress import progress_update_needed
+
+        metadata = sub.get("delivery_metadata") or {}
+        if not events and metadata.get("kanban_progress_root") != sub["task_id"]:
             return None
         task = self.kb.get_task(conn, sub["task_id"])
+        if not events and not progress_update_needed(task, sub):
+            return None
         logger.debug("kanban notifier: claimed %d event(s) for %s on board %s cursor %s→%s",
                      len(events), sub["task_id"], slug, old_cursor, cursor)
         return {"sub": sub, "old_cursor": old_cursor, "cursor": cursor, "events": events, "task": task, "board": slug}
@@ -832,6 +837,12 @@ class _KanbanNotification:
                     "kanban notifier: dropping subscription %s on %s after %d refusals", exc, False)
             return
         async with owner_scope:
+            if self.platform_str == "slack":
+                from gateway.kanban_slack_progress import update_progress_card
+                try:
+                    await update_progress_card(self)
+                except Exception:
+                    logger.warning("Kanban Slack progress update failed for %s", self.task_id, exc_info=True)
             if not await self._send_pings():
                 return
             # All text pings delivered (or skipped for non-push / wake-only).
